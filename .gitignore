@@ -1,0 +1,7 @@
+.env
+secrets/
+__pycache__/
+*.pyc
+data/
+downloads/
+drafts/
