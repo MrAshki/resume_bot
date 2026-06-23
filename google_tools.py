@@ -23,9 +23,14 @@ CALENDAR_ID = os.getenv("CALENDAR_ID", "")
 INTERVIEWER_NAME = os.getenv("INTERVIEWER_NAME", "")
 INTERVIEWER_EMAIL = os.getenv("INTERVIEWER_EMAIL", "")
 GOOGLE_IMPERSONATE_EMAIL = os.getenv("GOOGLE_IMPERSONATE_EMAIL", INTERVIEWER_EMAIL)
+GOOGLE_OAUTH_CLIENT = os.getenv("GOOGLE_OAUTH_CLIENT", "./secrets/oauth-client.json")
+GMAIL_TOKEN = os.getenv("GMAIL_TOKEN", "./secrets/gmail-token.json")
+GMAIL_USER = os.getenv("GMAIL_USER", "me")
+GMAIL_OAUTH_SCOPES = ["https://www.googleapis.com/auth/gmail.send"]
 DRAFTS_DIR = os.getenv("DRAFTS_DIR", "./drafts")
 TZ = ZoneInfo(os.getenv("TIMEZONE", "UTC"))
-ALLOWED_SLOT_HOURS = (14, 16)
+ALLOWED_SLOT_HOURS = (14,)
+WEEKEND_WEEKDAYS = {3, 4}  # Thursday, Friday (Python: Monday=0 .. Sunday=6) — Iranian weekend
 
 if not os.getenv("TIMEZONE"):
     logger.warning(
@@ -197,7 +202,7 @@ def get_sheet_rows() -> list[list[str]]:
 
 def _next_weekday(start: date) -> date:
     d = start
-    while d.weekday() >= 5:
+    while d.weekday() in WEEKEND_WEEKDAYS:
         d += timedelta(days=1)
     return d
 
@@ -212,55 +217,62 @@ def _slot_display(start_dt: datetime, end_dt: datetime) -> str:
 
 
 def _slot_candidates(day: date) -> list[tuple[datetime, datetime]]:
-    """Two fixed 1-hour slots per weekday: 14:00 and 16:00 local time."""
+    """Single fixed 1-hour slot per workday: 14:00 local time."""
     return [
         (datetime.combine(day, time(14, 0), tzinfo=TZ), datetime.combine(day, time(15, 0), tzinfo=TZ)),
-        (datetime.combine(day, time(16, 0), tzinfo=TZ), datetime.combine(day, time(17, 0), tzinfo=TZ)),
     ]
 
 
 def _validate_slot(start_dt: datetime) -> None:
     if start_dt.hour not in ALLOWED_SLOT_HOURS or start_dt.minute != 0:
-        raise ValueError(f"Invalid slot hour {start_dt.hour}:{start_dt.minute:02d} — only 14:00 and 16:00 allowed")
+        raise ValueError(f"Invalid slot hour {start_dt.hour}:{start_dt.minute:02d} — only 14:00 allowed")
+
+
+def _day_is_free(calendar, day: date) -> bool:
+    """True if the candidate's calendar has no events at all on this day."""
+    day_start = datetime.combine(day, time(0, 0), tzinfo=TZ)
+    day_end = datetime.combine(day, time(23, 59, 59), tzinfo=TZ)
+    body = {
+        "timeMin": day_start.isoformat(),
+        "timeMax": day_end.isoformat(),
+        "items": [{"id": CALENDAR_ID}],
+    }
+    result = calendar.freebusy().query(body=body).execute()
+    busy = result.get("calendars", {}).get(CALENDAR_ID, {}).get("busy", [])
+    return not busy
 
 
 def find_slots(max_days: int = 30) -> dict[str, str]:
     """
-    Find the first open 1-hour slot at 14:00 or 16:00 (local TIMEZONE) on a weekday,
-    starting from tomorrow. Skips Saturdays and Sundays.
+    Find the first workday (Saturday–Wednesday, skipping Thursday/Friday) whose
+    calendar has no events at all, starting from tomorrow, and book it at 14:00
+    local TIMEZONE for 1 hour. Days with any existing event are skipped entirely.
     """
     calendar = _service("calendar", "v3")
     day = _next_weekday(date.today() + timedelta(days=1))
     searched = 0
 
     while searched < max_days:
-        if day.weekday() >= 5:
+        if day.weekday() in WEEKEND_WEEKDAYS:
             day += timedelta(days=1)
             continue
 
-        for start_dt, end_dt in _slot_candidates(day):
+        if _day_is_free(calendar, day):
+            start_dt, end_dt = _slot_candidates(day)[0]
             _validate_slot(start_dt)
-            body = {
-                "timeMin": start_dt.isoformat(),
-                "timeMax": end_dt.isoformat(),
-                "items": [{"id": CALENDAR_ID}],
+            slot = {
+                "start": _calendar_datetime(start_dt),
+                "end": _calendar_datetime(end_dt),
+                "display": _slot_display(start_dt, end_dt),
+                "timezone": str(TZ),
             }
-            result = calendar.freebusy().query(body=body).execute()
-            busy = result.get("calendars", {}).get(CALENDAR_ID, {}).get("busy", [])
-            if not busy:
-                slot = {
-                    "start": _calendar_datetime(start_dt),
-                    "end": _calendar_datetime(end_dt),
-                    "display": _slot_display(start_dt, end_dt),
-                    "timezone": str(TZ),
-                }
-                logger.info("Found free slot: %s", slot["display"])
-                return slot
+            logger.info("Found free day, booking slot: %s", slot["display"])
+            return slot
 
         day = _next_weekday(day + timedelta(days=1))
         searched += 1
 
-    raise RuntimeError(f"No free slot found within {max_days} weekdays")
+    raise RuntimeError(f"No free day found within {max_days} workdays")
 
 
 def create_event(profile: CandidateProfile, slot: dict[str, str]) -> str:
@@ -311,6 +323,73 @@ def save_email_draft_local(to: str, subject: str, body: str) -> str:
         fh.write(f"To: {to}\nSubject: {subject}\n\n{body}")
     logger.info("Saved local email draft: %s", path)
     return path
+
+
+def _gmail_oauth_service():
+    """Gmail API client authenticated as the user via OAuth (works on personal Gmail).
+
+    Loads gmail-token.json, refreshes it if expired, or runs the installed-app
+    browser flow once to create it. Sending uses the user's own account, so the
+    message lands in their real Sent folder.
+    """
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    creds = None
+    if os.path.exists(GMAIL_TOKEN):
+        creds = Credentials.from_authorized_user_file(GMAIL_TOKEN, GMAIL_OAUTH_SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file(
+                GOOGLE_OAUTH_CLIENT, GMAIL_OAUTH_SCOPES
+            )
+            creds = flow.run_local_server(port=0)
+        os.makedirs(os.path.dirname(GMAIL_TOKEN) or ".", exist_ok=True)
+        with open(GMAIL_TOKEN, "w", encoding="utf-8") as fh:
+            fh.write(creds.to_json())
+
+    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def send_email(to: str, subject: str, body: str) -> str:
+    """Send the invite email from the user's Gmail account via OAuth.
+
+    Falls back to saving a local draft file if sending fails, so the pipeline
+    never crashes on email problems.
+    """
+    import base64
+    from email.mime.text import MIMEText
+
+    try:
+        gmail = _gmail_oauth_service()
+        message = MIMEText(body)
+        message["to"] = to
+        message["from"] = INTERVIEWER_EMAIL
+        message["subject"] = subject
+        raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
+        sent = (
+            gmail.users()
+            .messages()
+            .send(userId=GMAIL_USER, body={"raw": raw})
+            .execute()
+        )
+        message_id = sent["id"]
+        logger.info("Sent email %s to %s", message_id, to)
+        return message_id
+    except Exception as exc:
+        logger.warning(
+            "Gmail send failed (%s). Saving local draft instead. "
+            "Check that %s exists, the OAuth consent screen includes the "
+            "gmail.send scope, and %s is an authorized test user.",
+            exc,
+            GOOGLE_OAUTH_CLIENT,
+            INTERVIEWER_EMAIL,
+        )
+        return save_email_draft_local(to, subject, body)
 
 
 def create_gmail_draft(to: str, subject: str, body: str) -> str:

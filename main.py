@@ -31,7 +31,14 @@ def setup_logging(verbose: bool = False) -> None:
             logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-def _process_source(source: str, graph, thread_id: str | None = None) -> None:
+def _process_source(source: str, graph, thread_id: str | None = None) -> bool:
+    """Run the pipeline for a resume.
+
+    Returns True if the run finished without crashing — either fully completed
+    or cleanly paused at the approval gate waiting on Telegram. Returns False
+    on a crash (e.g. a dropped connection), so the caller can avoid marking
+    the source as processed and let it be retried on the next poll.
+    """
     thread_id = thread_id or str(uuid.uuid4())
     logger = logging.getLogger("main")
 
@@ -52,8 +59,10 @@ def _process_source(source: str, graph, thread_id: str | None = None) -> None:
         state = graph.get_state(config)
         if state.next:
             logger.info("Pipeline paused at approval gate for thread=%s", thread_id)
+        return True
     except Exception:
         logger.exception("Pipeline failed for source=%s", source)
+        return False
 
 
 def poll_drive_folder(graph) -> None:
@@ -68,8 +77,10 @@ def poll_drive_folder(graph) -> None:
                 if mem.is_file_processed(file_id):
                     continue
                 logger.info("New resume detected: %s (%s)", f.get("name"), file_id)
-                mem.mark_file_processed(file_id)
-                _process_source(file_id, graph)
+                if _process_source(file_id, graph):
+                    mem.mark_file_processed(file_id)
+                else:
+                    logger.warning("Will retry %s on next poll", file_id)
         except Exception:
             logger.exception("Drive poll error")
 

@@ -17,9 +17,9 @@ from google_tools import (
     INTERVIEWER_NAME,
     append_candidate,
     create_event,
-    create_gmail_draft,
     download_from_drive,
     find_slots,
+    send_email,
     update_candidate_status,
 )
 from llm import call_llm
@@ -240,7 +240,7 @@ def _clean_email_body(body: str) -> str:
 
 
 def schedule_interview(state: GraphState) -> GraphState:
-    logger.info("STEP 7+8: schedule_interview — create event + draft email")
+    logger.info("STEP 7+8: schedule_interview — create event + send email")
     profile = CandidateProfile.model_validate(state["profile"])
     slot = state["slot"]
 
@@ -260,8 +260,8 @@ def schedule_interview(state: GraphState) -> GraphState:
     )
     email_body = _clean_email_body(str(email_body))
     subject = f"Interview invitation — {profile.current_role or profile.name}"
-    draft_ref = create_gmail_draft(profile.email, subject, email_body)
-    logger.info("STEP 8: email draft saved as %s", draft_ref)
+    email_ref = send_email(profile.email, subject, email_body)
+    logger.info("STEP 8: invite email sent (%s) to %s", email_ref, profile.email)
 
     update_candidate_status(profile.email, "interview scheduled")
     mem.save_candidate(
